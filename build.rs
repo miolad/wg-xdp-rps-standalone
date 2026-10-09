@@ -12,11 +12,19 @@ fn main() {
         env::var_os("OUT_DIR").expect("OUT_DIR not set")
     );
 
+    let mut builder = SkeletonBuilder::new();
 
-    SkeletonBuilder::new()
+    builder
         .source(SRC)
-        .obj(out_dir.join("prog.bpf.o"))
-        .build_and_generate(out_dir.join("bpf.rs"))
+        .obj(out_dir.join("prog.bpf.o"));
+
+    if cfg!(feature = "extract-tx-keys") {
+        builder.clang_args([
+            "-DEXTRACT_TX_KEYS"
+        ]);
+    }
+
+    builder.build_and_generate(out_dir.join("bpf.rs"))
         .unwrap();
 
     println!("cargo:rerun-if-changed={SRC}");

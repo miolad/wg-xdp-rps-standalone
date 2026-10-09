@@ -2,7 +2,7 @@ mod bpf {
     include!(concat!(env!("OUT_DIR"), "/bpf.rs"));
 }
 
-use std::{mem::MaybeUninit, sync::{Arc, Barrier}};
+use std::{io::Write, mem::MaybeUninit};
 use bpf::ProgSkelBuilder;
 use libbpf_rs::{MapCore, MapFlags, libbpf_sys::bpf_cpumap_val, num_possible_cpus, skel::{OpenSkel, Skel, SkelBuilder}};
 use clap::Parser;
@@ -19,13 +19,26 @@ struct Args {
     cpumap_qsize: u32
 }
 
+#[cfg(feature = "extract-tx-keys")]
+#[repr(C)]
+struct HashKey {
+    // Little-endian
+    key_idx: u32,
+    incoming_port: u16
+}
+
 fn main() -> anyhow::Result<()> {
     let args = Args::parse();
     let xdp_iface_idx = if_nametoindex(args.xdp_iface.as_str())? as i32;
     println!("Attaching to interface {} (index {})", args.xdp_iface, xdp_iface_idx);
 
+    #[cfg(debug_assertions)]
     let mut skel_builder = ProgSkelBuilder::default();
+    #[cfg(debug_assertions)]
     skel_builder.obj_builder.debug(true);
+
+    #[cfg(not(debug_assertions))]
+    let skel_builder = ProgSkelBuilder::default();
 
     let mut open_object = MaybeUninit::uninit();
     let mut open_skel = skel_builder.open(&mut open_object)?;
@@ -52,14 +65,42 @@ fn main() -> anyhow::Result<()> {
 
     skel.links.wg_xdp_steering = Some(skel.progs.wg_xdp_steering.attach_xdp(xdp_iface_idx)?);
 
-    let barrier = Arc::new(Barrier::new(2));
-    let barrier_clone = Arc::clone(&barrier);
+    loop {
+        #[cfg(feature = "extract-tx-keys")]
+        print!("[q]uit, [d]ump keys: ");
+        #[cfg(not(feature = "extract-tx-keys"))]
+        print!("[q]uit: ");
+        std::io::stdout().flush()?;
+        let mut input = String::new();
+        std::io::stdin().read_line(&mut input)?;
 
-    ctrlc::set_handler(move || {
-        barrier_clone.wait();
-    })?;
+        match input.trim() {
+            "q" => break,
 
-    barrier.wait();
+            #[cfg(feature = "extract-tx-keys")]
+            "d" => {
+                println!("WireGuard tx keys:");
+                for k in skel.maps.tx_keys.keys() {
+                    assert_eq!(k.len(), std::mem::size_of::<HashKey>());
+
+                    let Some(val) = skel.maps.tx_keys.lookup(&k, MapFlags::ANY)? else {
+                        continue;
+                    };
+                    let key = unsafe {
+                        std::mem::transmute_copy::<[u8; std::mem::size_of::<HashKey>()], HashKey>(k.as_slice().try_into().unwrap())
+                    };
+
+                    print!("\tKey index: {}, incoming port: {}, ChaCha20 key: 0x", key.key_idx, key.incoming_port);
+                    for c in &val {
+                        print!("{:02x}", c);
+                    }
+                    println!();
+                }
+            },
+            _ => println!("Invalid input"),
+        }
+    }
+
     println!("Exiting...");
 
     Ok(())

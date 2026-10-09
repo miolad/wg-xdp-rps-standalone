@@ -37,6 +37,15 @@ struct {
     __uint(max_entries, 1); /* Will be overridden by user-space */
 } cpu_map SEC(".maps");
 
+#ifdef EXTRACT_TX_KEYS
+struct {
+    __uint(type, BPF_MAP_TYPE_HASH);
+    __type(key, struct hash_key);
+    __type(value, key256_t);
+    __uint(max_entries, 128);
+} tx_keys SEC(".maps");
+#endif
+
 u32 num_possible_cpus;
 
 SEC("fentry/wg_index_hashtable_replace")
@@ -50,6 +59,10 @@ int BPF_PROG(intercept_wg_session_keys, struct index_hashtable *table,
     nonce96_t nonce = {0};
     ChaCha20_Ctx cctx;
     long ret;
+
+#ifdef EXTRACT_TX_KEYS
+    key256_t send_key;
+#endif
 
     BPF_CORE_READ_INTO(&hk.key_idx, old, index);
     BPF_CORE_READ_INTO(&hk.incoming_port, new, peer, device, incoming_port);
@@ -67,6 +80,17 @@ int BPF_PROG(intercept_wg_session_keys, struct index_hashtable *table,
     ret = bpf_map_delete_elem(&crypto_ctxs_percpu, &hk);
     if (ret < 0)
         bpf_printk("intercept_wg_session_keys: failed to delete from crypto_ctxs_percpu map: %ld", ret);
+
+#ifdef EXTRACT_TX_KEYS
+    BPF_CORE_READ_INTO(&hk.key_idx, new_keypair, remote_index);
+    BPF_CORE_READ_INTO(&send_key, new_keypair, sending.key);
+
+    ret = bpf_map_update_elem(&tx_keys, &hk, &send_key, BPF_ANY);
+    if (ret < 0)
+        bpf_printk("intercept_wg_session_keys: failed to update tx_keys map: %ld", ret);
+    else
+        bpf_printk("intercept_wg_session_keys: updated tx_keys map with key_idx %u", hk.key_idx);
+#endif
 
     return 0;
 }
