@@ -95,6 +95,60 @@ int BPF_PROG(intercept_wg_session_keys, struct index_hashtable *table,
     return 0;
 }
 
+struct inner_tuple {
+    __be32 saddr;
+    __be32 daddr;
+    union {
+        u32 ports;
+        struct {
+            __be16 sport;
+            __be16 dport;
+        };
+    };
+    u8 protocol;
+    u8 ver_ihl;
+};
+
+/*
+ * Decrypt the first bytes of the inner packet (assumed IPv4 without options)
+ * by XORing them with the first ChaCha20 keystream block of this message.
+ * Returns 0 on success, -1 if no crypto context is known for this session.
+ */
+static __always_inline int wg_decrypt_inner_tuple(const struct hash_key *hk,
+        const __le64 *counter, const struct iphdr *inner_iph,
+        struct inner_tuple *t)
+{
+    ChaCha20_Ctx *cctx;
+    u32 chacha_block[16];
+    struct iphdr *inner_keystream_iph = (struct iphdr *)chacha_block;
+    long ret;
+
+    cctx = bpf_map_lookup_elem(&crypto_ctxs_percpu, hk);
+    if (!cctx) {
+        cctx = bpf_map_lookup_elem(&crypto_ctxs, hk);
+        if (!cctx)
+            return -1;
+
+        ret = bpf_map_update_elem(&crypto_ctxs_percpu, hk, cctx, BPF_ANY);
+        if (ret < 0) {
+            bpf_printk("wg_decrypt_inner_tuple: failed to update crypto_ctxs_percpu map: %ld", ret);
+            return -1;
+        }
+    }
+
+    __builtin_memcpy(&cctx->state[14], counter, sizeof(*counter));
+    ChaCha20_block_next(cctx->state, chacha_block);
+
+    t->saddr    = inner_iph->saddr    ^ inner_keystream_iph->saddr;
+    t->daddr    = inner_iph->daddr    ^ inner_keystream_iph->daddr;
+    t->protocol = inner_iph->protocol ^ inner_keystream_iph->protocol;
+    t->ver_ihl  = *(u8 *)inner_iph    ^ *(u8 *)inner_keystream_iph;
+    t->ports    = *((u32 *)(inner_iph + 1)) ^
+                                    *((u32 *)(inner_keystream_iph + 1));
+
+    return 0;
+}
+
 SEC("xdp")
 int wg_xdp_steering(struct xdp_md *ctx)
 {
@@ -106,14 +160,7 @@ int wg_xdp_steering(struct xdp_md *ctx)
     struct message_data *wgh = data + sizeof(*eth) + sizeof(*iph) + sizeof(*uh);
     u32 hash = 0;
     struct hash_key hk = {0};
-    ChaCha20_Ctx *cctx;
-    u32 chacha_block[16];
-    struct iphdr *inner_keystream_iph = (struct iphdr *)chacha_block;
-    struct iphdr *inner_iph           = (struct iphdr *)wgh->encrypted_data;
-    __be32 inner_saddr, inner_daddr;
-    __u8   inner_protocol;
-    u32    inner_ports;
-    long ret;
+    struct inner_tuple t;
 
     if (data + sizeof(*eth) + sizeof(*iph) + sizeof(*uh) + sizeof(*wgh) +
                                             MIN_INNER_PACKET_SIZE > data_end)
@@ -128,39 +175,82 @@ int wg_xdp_steering(struct xdp_md *ctx)
     hk.key_idx = wgh->key_idx;
     hk.incoming_port = bpf_ntohs(uh->dest);
 
-    cctx = bpf_map_lookup_elem(&crypto_ctxs_percpu, &hk);
-    if (!cctx) {
-        cctx = bpf_map_lookup_elem(&crypto_ctxs, &hk);
-        if (!cctx)
-            goto out;
-
-        ret = bpf_map_update_elem(&crypto_ctxs_percpu, &hk, cctx, BPF_ANY);
-        if (ret < 0) {
-            bpf_printk("wg_xdp_steering: failed to update crypto_ctxs_percpu map: %ld", ret);
-            goto out;
-        }
-    }
-
-    __builtin_memcpy(&cctx->state[14], &wgh->counter, sizeof(wgh->counter));
-    ChaCha20_block_next(cctx->state, chacha_block);
-
-    inner_saddr    = inner_iph->saddr          ^ inner_keystream_iph->saddr;
-    inner_daddr    = inner_iph->daddr          ^ inner_keystream_iph->daddr;
-    inner_protocol = inner_iph->protocol       ^ inner_keystream_iph->protocol;
-    inner_ports    = *((u32 *)(inner_iph + 1)) ^
-                                    *((u32 *)(inner_keystream_iph + 1));
+    if (wg_decrypt_inner_tuple(&hk, &wgh->counter,
+                    (struct iphdr *)wgh->encrypted_data, &t) < 0)
+        goto out;
 
     // Hash the inner five-tuple
-    hash = hash_ntuple(inner_saddr, inner_daddr, inner_protocol,
-                                                    inner_ports, hk.key_idx);
+    hash = hash_ntuple(t.saddr, t.daddr, t.protocol, t.ports, hk.key_idx);
 
     // bpf_printk("wg_xdp_steering: inner_ports 0x%x computed hash 0x%x for inner packet. Redirecting to CPU %u",
-    //                                             inner_ports, hash, hash % num_possible_cpus);
+    //                                             t.ports, hash, hash % num_possible_cpus);
 
     return bpf_redirect_map(&cpu_map, hash % num_possible_cpus, XDP_PASS);
 
 out:
     return XDP_PASS;
+}
+
+/*
+ * Alternative to wg_xdp_steering: instead of redirecting the frame ourselves,
+ * report the *inner* flow's addresses, protocol and ports as the dissected
+ * flow keys of the outer packet. The kernel hashes them into skb->hash, which
+ * RPS (and RFS) then use to pick the backlog CPU. Header offsets are left
+ * pointing at the real outer headers, and the packet itself is never touched.
+ *
+ * Everything that isn't a WireGuard data message of a known session is handed
+ * back to the kernel's built-in dissector.
+ */
+SEC("flow_dissector")
+int wg_flow_dissector(struct __sk_buff *skb)
+{
+    struct bpf_flow_keys *keys = skb->flow_keys;
+    struct {
+        struct iphdr        iph;
+        struct udphdr       uh;
+        struct message_data wgh;
+        u8                  inner[MIN_INNER_PACKET_SIZE];
+    } __attribute__((packed, aligned(8))) hdr; // inner IPv4 addrs/ports end up 4-aligned
+    struct hash_key hk = {0};
+    struct inner_tuple t;
+    __le64 counter;
+
+    if (keys->n_proto != bpf_htons(0x0800 /* IPv4 */))
+        goto out;
+    // Packet may be non-linear (or skb-less, via eth_get_headlen())
+    if (bpf_skb_load_bytes(skb, keys->nhoff, &hdr, sizeof(hdr)))
+        goto out;
+    if (hdr.iph.ihl != 5 || hdr.iph.protocol != 17 /* UDP */)
+        goto out;
+    if (hdr.iph.frag_off & bpf_htons(0x3fff /* MF | offset */))
+        goto out;
+    if (hdr.wgh.header.type != MESSAGE_DATA)
+        goto out;
+
+    hk.key_idx = hdr.wgh.key_idx;
+    hk.incoming_port = bpf_ntohs(hdr.uh.dest);
+    // Not 8-aligned inside hdr, and stack accesses must be aligned
+    counter = hdr.wgh.counter;
+
+    if (wg_decrypt_inner_tuple(&hk, &counter,
+                    (struct iphdr *)hdr.inner, &t) < 0)
+        goto out;
+    // Only an inner IPv4 header without options has the layout we decrypted
+    if (t.ver_ihl != 0x45)
+        goto out;
+
+    keys->thoff      = keys->nhoff + sizeof(struct iphdr);
+    keys->addr_proto = 0x0800; /* host byte order */
+    keys->ip_proto   = t.protocol;
+    keys->ipv4_src   = t.saddr;
+    keys->ipv4_dst   = t.daddr;
+    keys->sport      = t.sport;
+    keys->dport      = t.dport;
+
+    return BPF_OK;
+
+out:
+    return BPF_FLOW_DISSECTOR_CONTINUE;
 }
 
 char LICENSE[] SEC("license") = "GPL";
